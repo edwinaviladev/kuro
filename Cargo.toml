@@ -1,0 +1,17 @@
+[package]
+name = "kuro_ed"
+version = "0.1.0"
+edition = "2021"
+description = "Editor de texto minimalista en terminal escrito en Rust con tema Tokyo Night."
+repository = "https://github.com/edwinaviladev/kuro"
+
+[[bin]]
+name = "kuro"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+crossterm = "0.28"
+ratatui = "0.29"
+ignore = "0.4"
+syntect = "5"
