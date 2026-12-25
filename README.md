@@ -18,10 +18,17 @@ No busca ser un clon pesado de Vim ni un IDE complejo: se enfoca exclusivamente 
   - Escritura atómica mediante archivo temporal `.kuro_tmp_<pid>` + `sync_all` + `rename`, respetando permisos de solo lectura.
 - **Tema Tokyo Night integrado**:
   - Paleta `tokyonight-night` aplicada tanto a la interfaz (`#1a1b26` / `#16161e` / `#7aa2f7`) como al resaltado de código.
-- **JavaScript, TypeScript, JSX/TSX y Rust listos de fábrica**:
-  - Gramática dedicada para `.js`, `.mjs`, `.cjs`, `.jsx`, `.ts`, `.mts`, `.cts` y `.tsx` (`interface`, `type`, `enum`, modificadores TS, decoradores `@`, *template literals* `` `${...}` ``, etiquetas JSX/TSX), además de Rust, JSON, TOML, Markdown, HTML, CSS, Python, Go, C/C++ y más.
+- **JavaScript, TypeScript, HTML, CSS y Rust listos de fábrica**:
+  - Gramática dedicada para `.js`, `.mjs`, `.cjs`, `.jsx`, `.ts`, `.mts`, `.cts` y `.tsx` (`interface`, `type`, `enum`, modificadores TS, decoradores `@`, *template literals* `` `${...}` ``, etiquetas JSX/TSX), soporte completo Tokyo Night para **HTML (`.html`, `.htm`)** y **CSS/SCSS (`.css`, `.scss`)**, además de Rust, JSON, TOML, Markdown, Python, Go, C/C++ y más.
 - **Buscador de archivos del proyecto (`Ctrl+P`)**:
   - Filtrado *fuzzy* instantáneo que respeta `.gitignore` y excluye automáticamente `.git/` y `target/`.
+- **Convenciones de proyecto, auto-formato y micro-linter sin LSP**:
+  - Lee `.editorconfig` automáticamente y aplica convenciones limpias por defecto (**2 espacios** en JS/TS/JSX/TSX/HTML/CSS/SCSS/JSON/YAML/MD y **4 espacios** en Rust/Python/TOML).
+  - **Auto-indentación inteligente** al pulsar `Enter` (abriendo bloques `{}` y etiquetas `<div>|</div>` automáticamente), `Shift+Tab` para des-indentar, normalización de sangría/espacios al guardar con `Ctrl+S` y formateo completo con **`Alt+F`** (usa `biome`/`prettier` en JS/TS/HTML/CSS o `rustfmt` en Rust si están instalados, con fallback interno instantáneo).
+  - **Micro-linter visual** en tiempo real en la columna de números de línea: detecta llaves/paréntesis sin cerrar en código y CSS (`✖`), **etiquetas HTML sin cerrar o mal anidadas** (`✖`, respetando *void tags* como `<img>`/`<meta>`) y sangría fuera de convención (`▲`) sin consumir RAM extra.
+- **Autocompletado ligero + autocierre de pares y etiquetas HTML**:
+  - Popup flotante instantáneo en modo `Insert` con símbolos del propio archivo (`buf`) y vocabulario de **JS/TS, HTML, CSS/SCSS y Rust** (`kw`, incluyendo propiedades CSS con guiones como `justify-content`, `flex-direction`, `background-color`), aceptando con `Tab` (o `Ctrl+Espacio`).
+  - Autocierre inteligente de `{}`, `()`, `[]`, `""`, `''`, `` `` `` y **etiquetas HTML** (escribir `<section>` inserta `</section>` automáticamente).
 - **Iconos para `JetBrainsMono Nerd Font`**:
   - Iconos automáticos por lenguaje en la barra de estado y en el selector `Ctrl+P`.
 
@@ -90,7 +97,9 @@ En aplicaciones TUI, la fuente tipográfica la renderiza tu emulador de terminal
 | `Ctrl+P` | Abrir buscador de archivos del proyecto |
 | `/` | Buscar texto dentro del archivo actual |
 | `n` / `N` | Saltar a la siguiente / anterior coincidencia |
-| `Ctrl+S` | Guardar archivo al instante |
+| `Ctrl+S` | Guardar archivo al instante (normaliza sangría y espacios finales) |
+| `Alt+F` | Formatear archivo completo (`rustfmt` / `biome` / `prettier` o motor interno) |
+| `Shift+Tab` | Des-indentar la línea actual un nivel |
 | `?` | Mostrar / ocultar ayuda rápida en pantalla |
 | `q` | Salir (si hay cambios sin guardar, pide confirmación con `q`, `y` o `!`) |
 
@@ -104,14 +113,16 @@ En aplicaciones TUI, la fuente tipográfica la renderiza tu emulador de terminal
 | `Enter` | Nueva línea en `Insert` / abrir archivo en `Ctrl+P` / fijar búsqueda en `/` |
 | `Backspace` / `Supr` | Borrar carácter anterior / siguiente (une líneas en extremos) |
 | `Flechas` / `Home` / `End` | Mover el cursor libremente dentro de `Insert` |
-| `Tab` | Insertar 4 espacios |
-| `↑` / `↓` | Mover selección en la lista de archivos `Ctrl+P` |
+| `Tab` / `Shift+Tab` | Aceptar sugerencia de autocompletado o insertar sangría / Des-indentar |
+| `Ctrl+Espacio` / `Ctrl+N` | Abrir o rotar sugerencias de autocompletado |
+| `Alt+F` | Formatear el archivo actual sin salir de `Insert` |
+| `↑` / `↓` | Mover selección en autocompletado o en la lista `Ctrl+P` |
 
 ---
 
 ## Arquitectura
 
-`kuro` mantiene una arquitectura compacta y estricta de **6 módulos** sin dependencias innecesarias:
+`kuro` mantiene una arquitectura compacta y estricta de **8 módulos** sin dependencias innecesarias:
 
 ```text
 src/
@@ -120,7 +131,9 @@ src/
 ├── buffer.rs      # Buffer UTF-8 indexado por carácter (char), snapshots y guardado atómico
 ├── fs_index.rs    # Escaneo del proyecto con `ignore` y filtrado fuzzy de rutas
 ├── highlight.rs   # Motor `syntect`, gramática JS/TS/TSX, tema Tokyo Night y caché por versión
-└── ui.rs          # Renderizado en `ratatui`, números de línea, tabs=4 espacios e iconos Nerd Font
+├── format.rs      # Lectura de .editorconfig, auto-indentación, formateador Alt+F y micro-linter
+├── complete.rs    # Autocompletado ligero en memoria (buffer + keywords) y autocierre de pares
+└── ui.rs          # Renderizado en `ratatui`, diagnósticos en gutter, popup e iconos Nerd Font
 ```
 
 ### Desarrollo y pruebas
