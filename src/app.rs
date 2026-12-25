@@ -3,6 +3,8 @@ use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::buffer::{BufferSnapshot, Cursor, TextBuffer};
+use crate::complete::{self, CompletionMenu};
+use crate::format::{self, FormatConfig, LintReport};
 use crate::fs_index::{rel_display, FileIndex};
 use crate::highlight::Highlighter;
 
@@ -11,18 +13,15 @@ const PICKER_LIMIT: usize = 50;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode { Normal, Insert, Picker, Search }
-
 #[derive(Debug, Clone)]
 pub struct PickerState { pub query: String, pub matches: Vec<String>, pub selected: usize }
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SearchMatch { pub row: usize, pub col: usize }
-
 #[derive(Debug, Clone)]
 pub struct SearchState { pub query: String, pub matches: Vec<SearchMatch>, pub current: usize }
 
 #[derive(Default)]
-struct Flags { pending_quit: bool, pending_open: Option<String>, pending_d: bool, rescan_needed: bool }
+struct Flags { pending_quit: bool, pending_open: Option<String>, pending_d: bool, rescan_needed: bool, lint_cache: Option<(u64, Option<usize>)> }
 
 pub struct App {
     pub mode: Mode,
@@ -38,6 +37,9 @@ pub struct App {
     pub(crate) scroll_col: usize,
     pub(crate) show_help: bool,
     pub(crate) save_as: Option<String>,
+    pub(crate) fmt_cfg: FormatConfig,
+    pub(crate) lint: LintReport,
+    pub(crate) completion: Option<CompletionMenu>,
     needs_snapshot: bool,
     flags: Flags,
 }
@@ -48,18 +50,16 @@ impl App {
             Some(p) => {
                 let res = if p.is_absolute() || p.exists() { p } else { root.join(&p) };
                 let lbl = rel_display(&root, &res);
-                if res.exists() {
-                    (TextBuffer::from_file(&res)?, format!("{lbl} — i escribir • Ctrl+S guardar • ? ayuda"))
-                } else {
-                    (TextBuffer::empty(Some(res)), format!("[Nuevo] {lbl} — i escribir • Ctrl+S guardar"))
-                }
+                if res.exists() { (TextBuffer::from_file(&res)?, format!("{lbl} — i escribir • Ctrl+S guardar • Alt+F formato")) }
+                else { (TextBuffer::empty(Some(res)), format!("[Nuevo] {lbl} — i escribir • Ctrl+S guardar")) }
             }
             None => (TextBuffer::empty(None), "Listo — i escribir • Ctrl+P archivos • Ctrl+S guardar • ? ayuda".into()),
         };
+        let fmt_cfg = FormatConfig::resolve(&root, buffer.path.as_deref());
         Ok(Self {
             mode: Mode::Normal, buffer, scroll_row: 0, picker: None, search: None,
-            undo_stack: Vec::new(), redo_stack: Vec::new(), status, should_quit: false,
-            root, scroll_col: 0, show_help: false, save_as: None, needs_snapshot: true, flags: Flags::default(),
+            undo_stack: Vec::new(), redo_stack: Vec::new(), status, should_quit: false, root, scroll_col: 0,
+            show_help: false, save_as: None, fmt_cfg, lint: LintReport::default(), completion: None, needs_snapshot: true, flags: Flags::default(),
         })
     }
 
@@ -85,23 +85,29 @@ impl App {
     pub fn redo(&mut self) { self.step_history(false); }
     pub fn find_next(&mut self) { self.jump_search(Some(true)); }
     pub fn find_prev(&mut self) { self.jump_search(Some(false)); }
+    pub(crate) fn is_typing_mode(&self) -> bool { self.save_as.is_some() || matches!(self.mode, Mode::Insert | Mode::Picker | Mode::Search) }
+    pub(crate) fn take_rescan_needed(&mut self) -> bool { std::mem::take(&mut self.flags.rescan_needed) }
+    fn file_ext(&self) -> String { self.buffer.path.as_deref().and_then(|p| p.extension()).and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase() }
+    fn refresh_format_config(&mut self) { self.fmt_cfg = FormatConfig::resolve(&self.root, self.buffer.path.as_deref()); self.flags.lint_cache = None; }
 
-    pub(crate) fn is_typing_mode(&self) -> bool {
-        self.save_as.is_some() || matches!(self.mode, Mode::Insert | Mode::Picker | Mode::Search)
+    pub(crate) fn ensure_lint_fresh(&mut self) {
+        let key = (self.buffer.version, (self.mode == Mode::Insert).then_some(self.buffer.cursor.row));
+        if self.flags.lint_cache != Some(key) {
+            let ext = self.file_ext();
+            self.lint = format::lint_buffer(&self.buffer.lines, self.fmt_cfg, &ext, key.1);
+            self.flags.lint_cache = Some(key);
+        }
     }
 
-    pub(crate) fn take_rescan_needed(&mut self) -> bool { std::mem::take(&mut self.flags.rescan_needed) }
-
     fn step_history(&mut self, is_undo: bool) {
+        self.completion = None;
         let cur = self.buffer.snapshot();
         let (snap, rem, label) = if is_undo {
             let Some(s) = self.undo_stack.pop() else { self.status = "Nada que deshacer".into(); return; };
-            push_capped(&mut self.redo_stack, cur);
-            (s, self.undo_stack.len(), "Deshacer")
+            push_capped(&mut self.redo_stack, cur); (s, self.undo_stack.len(), "Deshacer")
         } else {
             let Some(s) = self.redo_stack.pop() else { self.status = "Nada que rehacer".into(); return; };
-            push_capped(&mut self.undo_stack, cur);
-            (s, self.redo_stack.len(), "Rehacer")
+            push_capped(&mut self.undo_stack, cur); (s, self.redo_stack.len(), "Rehacer")
         };
         self.buffer.restore(snap);
         self.needs_snapshot = true;
@@ -136,10 +142,11 @@ impl App {
             }
         }
         if std::mem::take(&mut self.flags.pending_d) && !ctrl && key.code == KeyCode::Char('d') {
-            self.force_checkpoint();
-            self.buffer.delete_line();
-            self.status = "Línea borrada (u para deshacer)".into();
-            return Ok(());
+            self.force_checkpoint(); self.buffer.delete_line();
+            self.status = "Línea borrada (u para deshacer)".into(); return Ok(());
+        }
+        if is_pure_alt(key.modifiers) && matches!(key.code, KeyCode::Char('f' | 'F')) {
+            self.force_checkpoint(); self.status = format::format_buffer(&mut self.buffer, self.fmt_cfg); return Ok(());
         }
         if ctrl {
             match key.code {
@@ -155,6 +162,7 @@ impl App {
         }
         if self.apply_nav_key(key.code).is_some() { return Ok(()); }
         match key.code {
+            KeyCode::BackTab => { self.force_checkpoint(); format::outdent_line(&mut self.buffer, self.fmt_cfg); }
             KeyCode::Char('h') => self.buffer.move_cursor(0, -1),
             KeyCode::Char('j') => self.buffer.move_cursor(1, 0),
             KeyCode::Char('k') => self.buffer.move_cursor(-1, 0),
@@ -178,10 +186,7 @@ impl App {
             KeyCode::Char('x') | KeyCode::Delete => { self.force_checkpoint(); self.buffer.delete_forward(); }
             KeyCode::Char('d') => self.flags.pending_d = true,
             KeyCode::Char('u') => self.undo(),
-            KeyCode::Char('/') => {
-                self.mode = Mode::Search;
-                self.search = Some(SearchState { query: String::new(), matches: Vec::new(), current: 0 });
-            }
+            KeyCode::Char('/') => { self.mode = Mode::Search; self.search = Some(SearchState { query: String::new(), matches: Vec::new(), current: 0 }); }
             KeyCode::Char('n') => self.find_next(),
             KeyCode::Char('N') => self.find_prev(),
             KeyCode::Char('?') => self.show_help = !self.show_help,
@@ -192,30 +197,53 @@ impl App {
     }
 
     fn on_insert(&mut self, key: KeyEvent, index: &FileIndex, hl: &mut Highlighter) -> Result<()> {
+        if is_pure_alt(key.modifiers) && matches!(key.code, KeyCode::Char('f' | 'F')) {
+            self.force_checkpoint(); self.completion = None;
+            self.status = format::format_buffer(&mut self.buffer, self.fmt_cfg); return Ok(());
+        }
         if is_pure_ctrl(key.modifiers) {
             match key.code {
-                KeyCode::Char('s' | 'S') => self.trigger_save(hl),
-                KeyCode::Char('p' | 'P') => self.open_picker(index),
+                KeyCode::Char('s' | 'S') => { self.completion = None; self.trigger_save(hl); }
+                KeyCode::Char('p' | 'P') => { self.completion = None; self.open_picker(index); }
+                KeyCode::Char(' ' | 'n' | 'N') => {
+                    if let Some(m) = &mut self.completion { m.selected = (m.selected + 1) % m.items.len(); }
+                    else { self.completion = complete::compute_completions(&self.buffer, true); }
+                }
                 _ => {}
             }
             return Ok(());
         }
+        if self.completion.is_some() && matches!(key.code, KeyCode::Tab | KeyCode::Down | KeyCode::Up) {
+            if key.code == KeyCode::Tab {
+                if let Some(chosen) = self.completion.take() { self.checkpoint(); complete::accept_completion(&mut self.buffer, &chosen); }
+            } else if let Some(m) = &mut self.completion {
+                let n = m.items.len();
+                m.selected = if key.code == KeyCode::Down { (m.selected + 1) % n } else { (m.selected + n - 1) % n };
+            }
+            return Ok(());
+        }
         if let Some(row_changed) = self.apply_nav_key(key.code) {
+            self.completion = None;
             if row_changed { self.needs_snapshot = true; }
             return Ok(());
         }
         match key.code {
-            KeyCode::Esc => { self.mode = Mode::Normal; self.status = "Modo Normal — Ctrl+S guardar • i escribir • q salir".into(); }
-            KeyCode::Enter => { self.checkpoint(); self.buffer.insert_newline(); self.needs_snapshot = true; }
+            KeyCode::Esc => { (self.mode, self.completion) = (Mode::Normal, None); self.status = "Modo Normal — Ctrl+S guardar • Alt+F formato • i escribir".into(); }
+            KeyCode::Enter => { self.checkpoint(); self.completion = None; format::insert_smart_newline(&mut self.buffer, self.fmt_cfg); self.needs_snapshot = true; }
             KeyCode::Backspace => {
                 let join = self.buffer.cursor.col == 0 && self.buffer.cursor.row > 0;
                 self.checkpoint();
-                self.buffer.delete_back();
+                self.completion = complete::backspace_assisted(&mut self.buffer, self.fmt_cfg);
                 if join { self.needs_snapshot = true; }
             }
-            KeyCode::Delete => { self.checkpoint(); self.buffer.delete_forward(); }
-            KeyCode::Tab => { self.checkpoint(); (0..4).for_each(|_| self.buffer.insert_char(' ')); }
-            KeyCode::Char(ch) if is_printable(key.modifiers, ch) => { self.checkpoint(); self.buffer.insert_char(ch); }
+            KeyCode::Delete => { self.checkpoint(); self.buffer.delete_forward(); self.completion = complete::compute_completions(&self.buffer, false); }
+            KeyCode::Tab => { self.checkpoint(); format::insert_smart_tab(&mut self.buffer, self.fmt_cfg); }
+            KeyCode::BackTab => { self.checkpoint(); self.completion = None; format::outdent_line(&mut self.buffer, self.fmt_cfg); }
+            KeyCode::Char(ch) if is_printable(key.modifiers, ch) => {
+                self.checkpoint();
+                let ext = self.file_ext();
+                self.completion = complete::type_char_assisted(&mut self.buffer, ch, &ext);
+            }
             _ => {}
         }
         Ok(())
@@ -233,32 +261,27 @@ impl App {
             }
             KeyCode::Enter => {
                 let Some(rel) = self.picker.as_ref().and_then(|p| p.matches.get(p.selected)).cloned() else {
-                    self.status = "Sin archivos coincidentes".into();
-                    return Ok(());
+                    self.status = "Sin archivos coincidentes".into(); return Ok(());
                 };
                 if self.buffer.dirty && self.flags.pending_open.as_deref() != Some(rel.as_str()) {
                     self.flags.pending_open = Some(rel);
-                    self.status = "Cambios sin guardar: Enter otra vez para descartar o Esc para cancelar".into();
-                    return Ok(());
+                    self.status = "Cambios sin guardar: Enter otra vez para descartar o Esc para cancelar".into(); return Ok(());
                 }
                 match TextBuffer::from_file(&index.root.join(&rel)) {
                     Ok(buf) => {
-                        self.buffer = buf;
-                        self.buffer.cursor = Cursor { row: 0, col: 0 };
+                        self.buffer = buf; self.buffer.cursor = Cursor { row: 0, col: 0 };
                         (self.scroll_row, self.scroll_col) = (0, 0);
-                        self.undo_stack.clear();
-                        self.redo_stack.clear();
-                        (self.picker, self.flags.pending_open, self.mode) = (None, None, Mode::Normal);
+                        self.undo_stack.clear(); self.redo_stack.clear();
+                        (self.picker, self.completion, self.flags.pending_open, self.mode) = (None, None, None, Mode::Normal);
+                        self.refresh_format_config();
                         let _ = hl.highlight_lines(self.buffer.path.as_deref(), self.buffer.version, &self.buffer.lines);
-                        self.status = format!("Abierto: {rel}");
+                        self.status = format!("Abierto: {rel} ({})", self.fmt_cfg.badge());
                     }
                     Err(e) => self.status = format!("Error al abrir {rel}: {e}"),
                 }
             }
             _ => if let Some(p) = &mut self.picker {
-                if edit_input(&mut p.query, key) {
-                    (self.flags.pending_open, p.matches, p.selected) = (None, index.filter(&p.query, PICKER_LIMIT), 0);
-                }
+                if edit_input(&mut p.query, key) { (self.flags.pending_open, p.matches, p.selected) = (None, index.filter(&p.query, PICKER_LIMIT), 0); }
             },
         }
         Ok(())
@@ -273,9 +296,7 @@ impl App {
                     if let Some(m) = s.matches.get(s.current) {
                         self.buffer.cursor = Cursor { row: m.row, col: m.col };
                         self.status = format!("[{}/{}] \"{}\" (n/N navegar)", s.current + 1, s.matches.len(), s.query);
-                    } else {
-                        self.status = format!("Sin coincidencias para \"{}\"", s.query);
-                    }
+                    } else { self.status = format!("Sin coincidencias para \"{}\"", s.query); }
                 }
             }
             _ => if self.search.as_mut().map(|s| edit_input(&mut s.query, key)) == Some(true) { self.jump_search(None); },
@@ -291,6 +312,7 @@ impl App {
                 let name = raw.trim();
                 if name.is_empty() { self.status = "Nombre vacío".into(); return Ok(()); }
                 self.buffer.path = Some(self.root.join(name));
+                self.refresh_format_config();
                 self.trigger_save(hl);
                 if !self.buffer.dirty { self.flags.rescan_needed = true; }
             }
@@ -301,40 +323,41 @@ impl App {
 
     fn open_new_line(&mut self, below: bool) {
         self.force_checkpoint();
-        self.buffer.cursor.col = if below { self.buffer.current_line_len() } else { 0 };
-        self.buffer.insert_newline();
-        if !below { self.buffer.move_cursor(-1, 0); }
+        if below {
+            self.buffer.cursor.col = self.buffer.current_line_len();
+            format::insert_smart_newline(&mut self.buffer, self.fmt_cfg);
+        } else {
+            let lead: String = self.buffer.lines[self.buffer.cursor.row].chars().take_while(|&c| c == ' ' || c == '\t').collect();
+            self.buffer.cursor.col = 0; self.buffer.insert_newline(); self.buffer.move_cursor(-1, 0);
+            lead.chars().for_each(|c| self.buffer.insert_char(c));
+        }
         self.enter_insert();
     }
 
     fn enter_insert(&mut self) {
-        (self.mode, self.needs_snapshot) = (Mode::Insert, true);
-        self.status = "-- INSERT -- (Esc volver a Normal • Ctrl+S guardar rápido)".into();
+        (self.mode, self.needs_snapshot, self.completion) = (Mode::Insert, true, None);
+        self.status = "-- INSERT -- (Tab autocompletar/sangría • Ctrl+S guardar • Esc Normal)".into();
     }
 
     fn force_checkpoint(&mut self) { self.needs_snapshot = true; self.checkpoint(); }
-
     fn checkpoint(&mut self) {
-        if self.needs_snapshot {
-            push_capped(&mut self.undo_stack, self.buffer.snapshot());
-            self.redo_stack.clear();
-            self.needs_snapshot = false;
-        }
+        if self.needs_snapshot { push_capped(&mut self.undo_stack, self.buffer.snapshot()); self.redo_stack.clear(); self.needs_snapshot = false; }
     }
 
     fn open_picker(&mut self, index: &FileIndex) {
-        (self.mode, self.flags.pending_open) = (Mode::Picker, None);
+        (self.mode, self.flags.pending_open, self.completion) = (Mode::Picker, None, None);
         self.picker = Some(PickerState { query: String::new(), matches: index.filter("", PICKER_LIMIT), selected: 0 });
     }
 
     fn trigger_save(&mut self, hl: &mut Highlighter) {
         if self.buffer.path.is_none() { self.save_as = Some(String::new()); return; }
+        format::normalize_buffer(&mut self.buffer, self.fmt_cfg);
         match self.buffer.save() {
             Ok(()) => {
                 self.flags.pending_quit = false;
                 let lbl = self.buffer.path.as_deref().map(|p| rel_display(&self.root, p)).unwrap_or_default();
                 let _ = hl.highlight_lines(self.buffer.path.as_deref(), self.buffer.version, &self.buffer.lines);
-                self.status = format!("Guardado: {lbl} ({} líneas)", self.buffer.line_count());
+                self.status = format!("Guardado: {lbl} ({} líneas, {})", self.buffer.line_count(), self.fmt_cfg.badge());
             }
             Err(e) => self.status = format!("Error al guardar: {e}"),
         }
@@ -344,9 +367,7 @@ impl App {
         if self.buffer.dirty {
             self.flags.pending_quit = true;
             self.status = "Cambios sin guardar: Ctrl+S guardar, o q / y / ! para salir sin guardar".into();
-        } else {
-            self.should_quit = true;
-        }
+        } else { self.should_quit = true; }
     }
 
     fn jump_search(&mut self, step_dir: Option<bool>) {
@@ -370,17 +391,9 @@ impl App {
 }
 
 fn edit_input(buf: &mut String, key: KeyEvent) -> bool {
-    match key.code {
-        KeyCode::Backspace => { buf.pop(); true }
-        KeyCode::Char(ch) if is_printable(key.modifiers, ch) => { buf.push(ch); true }
-        _ => false,
-    }
+    match key.code { KeyCode::Backspace => { buf.pop(); true } KeyCode::Char(ch) if is_printable(key.modifiers, ch) => { buf.push(ch); true } _ => false }
 }
-
-fn push_capped(stack: &mut Vec<BufferSnapshot>, snap: BufferSnapshot) {
-    if stack.len() >= MAX_HISTORY { stack.remove(0); }
-    stack.push(snap);
-}
-
+fn push_capped(stack: &mut Vec<BufferSnapshot>, snap: BufferSnapshot) { if stack.len() >= MAX_HISTORY { stack.remove(0); } stack.push(snap); }
 fn is_pure_ctrl(m: KeyModifiers) -> bool { m.contains(KeyModifiers::CONTROL) && !m.contains(KeyModifiers::ALT) }
+fn is_pure_alt(m: KeyModifiers) -> bool { m.contains(KeyModifiers::ALT) && !m.contains(KeyModifiers::CONTROL) }
 fn is_printable(m: KeyModifiers, ch: char) -> bool { !ch.is_control() && (m.contains(KeyModifiers::CONTROL) == m.contains(KeyModifiers::ALT)) }

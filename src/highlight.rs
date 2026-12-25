@@ -126,6 +126,12 @@ impl Highlighter {
                 .find_syntax_by_name("TypeScript")
                 .or_else(|| self.syntax_set.find_syntax_by_extension("js"));
         }
+        if lower == "scss" {
+            return self
+                .syntax_set
+                .find_syntax_by_extension("scss")
+                .or_else(|| self.syntax_set.find_syntax_by_extension("css"));
+        }
         self.syntax_set.find_syntax_by_extension(&lower)
     }
 }
@@ -153,16 +159,16 @@ fn tokyo_night_theme() -> Theme {
         scopes: vec![
             rule("comment, punctuation.definition.comment", 86, 95, 137), // #565f89
             rule("string, string.quoted, string.template", 158, 206, 106), // #9ece6a
-            rule("constant.character.escape, punctuation.section.embedded", 137, 221, 255), // #89ddff
-            rule("constant.numeric, constant.language, constant.other", 255, 158, 100), // #ff9e64
+            rule("constant.character.escape, constant.character.entity, punctuation.section.embedded", 137, 221, 255), // #89ddff
+            rule("constant.numeric, constant.language, constant.other, support.constant, keyword.other.unit, punctuation.definition.constant", 255, 158, 100), // #ff9e64
             rule("variable.language, entity.name.tag", 247, 118, 142),    // #f7768e
-            rule("keyword, storage.type, storage.modifier", 187, 154, 247), // #bb9af7
-            rule("keyword.operator, punctuation.accessor, punctuation.definition.tag", 137, 221, 255), // #89ddff
+            rule("keyword, storage.type, storage.modifier, punctuation.definition.keyword", 187, 154, 247), // #bb9af7
+            rule("keyword.operator, punctuation.accessor, punctuation.definition.tag, punctuation.separator", 137, 221, 255), // #89ddff
             rule("entity.name.function, support.function, meta.function-call", 122, 162, 247), // #7aa2f7
-            rule("entity.name.function.macro, support.macro, meta.decorator, variable.parameter", 224, 175, 104), // #e0af68
-            rule("entity.name.type, entity.name.class, entity.name.struct, entity.name.enum, entity.name.trait, support.type, support.class", 42, 195, 222), // #2ac3de
+            rule("entity.name.function.macro, support.macro, meta.decorator, variable.parameter, entity.other.attribute-name.id", 224, 175, 104), // #e0af68
+            rule("entity.name.type, entity.name.class, entity.name.struct, entity.name.enum, entity.name.trait, support.type, support.class, entity.other.attribute-name.class", 42, 195, 222), // #2ac3de
             rule("variable.other.property, variable.other.member, entity.other.attribute-name, support.type.property-name", 115, 218, 202), // #73daca
-            rule("entity.name.namespace, support.module", 125, 207, 255), // #7dcfff
+            rule("entity.name.namespace, support.module, entity.other.attribute-name.pseudo-class, entity.other.attribute-name.pseudo-element, variable.other.custom-property", 125, 207, 255), // #7dcfff
         ],
     }
 }
@@ -267,6 +273,18 @@ mod tests {
             assert!(out[0].iter().any(|t| t.fg == Some((187, 154, 247))), "{file} keyword");
             assert!(out[0].iter().any(|t| t.fg == Some((42, 195, 222))), "{file} type");
             assert!(out[1].iter().any(|t| t.fg == Some((158, 206, 106))), "{file} template");
+        }
+
+        let html = vec!["<section class=\"hero\">Hola</section>".to_string()];
+        let h_out = hl.highlight_lines(Some(Path::new("index.html")), 3, &html);
+        assert!(h_out[0].iter().any(|t| t.fg == Some((247, 118, 142)))); // tag #f7768e
+        assert!(h_out[0].iter().any(|t| t.fg == Some((158, 206, 106)))); // attr string #9ece6a
+
+        let css = vec![".hero { display: flex; padding: 16px; color: #c0caf5; }".to_string()];
+        for file in ["styles.css", "styles.scss"] {
+            let c_out = hl.highlight_lines(Some(Path::new(file)), 4, &css);
+            assert!(c_out[0].len() > 3, "{file} tokenized");
+            assert!(c_out[0].iter().any(|t| t.fg.is_some()), "{file} colored");
         }
     }
 }

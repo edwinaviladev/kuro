@@ -1,5 +1,7 @@
 mod app;
 mod buffer;
+mod complete;
+mod format;
 mod fs_index;
 mod highlight;
 mod ui;
@@ -159,7 +161,7 @@ mod tests {
         "iñ🚀fin".chars().for_each(|c| press(&mut app, KeyCode::Char(c), KeyModifiers::NONE, &empty_idx, &mut hl));
         press(&mut app, KeyCode::Char('{'), KeyModifiers::CONTROL | KeyModifiers::ALT, &empty_idx, &mut hl);
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE, &empty_idx, &mut hl);
-        assert_eq!(app.buffer.lines[0], "ñ🚀fin{");
+        assert_eq!(app.buffer.lines[0], "ñ🚀fin{}");
 
         "/fin".chars().for_each(|c| press(&mut app, KeyCode::Char(c), KeyModifiers::NONE, &empty_idx, &mut hl));
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE, &empty_idx, &mut hl);

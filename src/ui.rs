@@ -8,9 +8,9 @@ use ratatui::Frame;
 
 use crate::app::{App, Mode};
 use crate::buffer::char_len;
+use crate::format::LintKind;
 use crate::highlight::{Highlighter, StyledToken};
 
-// Paleta oficial Tokyo Night (tokyonight-night)
 const BG_MAIN: Color = Color::Rgb(26, 27, 38);       // #1a1b26
 const BG_CUR_LINE: Color = Color::Rgb(41, 46, 66);   // #292e42
 const BG_BAR: Color = Color::Rgb(22, 22, 30);        // #16161e
@@ -24,6 +24,7 @@ const TN_CYAN: Color = Color::Rgb(125, 207, 255);    // #7dcfff
 const TN_GREEN: Color = Color::Rgb(158, 206, 106);   // #9ece6a
 const TN_PURPLE: Color = Color::Rgb(187, 154, 247);  // #bb9af7
 const TN_YELLOW: Color = Color::Rgb(224, 175, 104);  // #e0af68
+const TN_RED: Color = Color::Rgb(247, 118, 142);     // #f7768e
 const TN_MATCH_BG: Color = Color::Rgb(61, 89, 161);  // #3d59a1
 
 fn sty(fg: Color, bg: Color) -> Style { Style::default().fg(fg).bg(bg) }
@@ -39,8 +40,9 @@ fn nerd_icon(path_str: &str) -> &'static str {
         "json" => "\u{e60b}",
         "md" => "\u{e73e}",
         "toml" | "yaml" | "yml" => "\u{e615}",
-        "html" => "\u{e736}",
+        "html" | "htm" => "\u{e736}",
         "css" => "\u{e749}",
+        "scss" => "\u{e758}",
         "py" => "\u{e73c}",
         _ => "\u{f15c}",
     }
@@ -48,9 +50,7 @@ fn nerd_icon(path_str: &str) -> &'static str {
 
 pub fn draw(frame: &mut ratatui::Frame, app: &mut App, highlighter: &mut Highlighter) {
     let area = frame.area();
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
+    if area.width == 0 || area.height == 0 { return; }
 
     let (editor_area, bar_area) = if area.height == 1 {
         (Rect::new(area.x, area.y, area.width, 0), area)
@@ -64,6 +64,7 @@ pub fn draw(frame: &mut ratatui::Frame, app: &mut App, highlighter: &mut Highlig
 
     let viewport_h = editor_area.height as usize;
     app.ensure_cursor_visible(viewport_h);
+    app.ensure_lint_fresh();
 
     let digits = (app.buffer.line_count().max(1).ilog10() as usize + 1).max(2);
     let gutter_w = if (editor_area.width as usize) > digits + 6 { digits + 3 } else { 0 };
@@ -75,11 +76,8 @@ pub fn draw(frame: &mut ratatui::Frame, app: &mut App, highlighter: &mut Highlig
         .unwrap_or(0);
 
     if code_w > 0 {
-        if cur_vcol < app.scroll_col {
-            app.scroll_col = cur_vcol;
-        } else if cur_vcol >= app.scroll_col + code_w {
-            app.scroll_col = cur_vcol + 1 - code_w;
-        }
+        if cur_vcol < app.scroll_col { app.scroll_col = cur_vcol; }
+        else if cur_vcol >= app.scroll_col + code_w { app.scroll_col = cur_vcol + 1 - code_w; }
     } else {
         app.scroll_col = 0;
     }
@@ -106,6 +104,9 @@ pub fn draw(frame: &mut ratatui::Frame, app: &mut App, highlighter: &mut Highlig
         let rel_x = gutter_w.saturating_add(cur_vcol.saturating_sub(app.scroll_col)) as u16;
         let cx = (editor_area.x + rel_x).min(editor_area.right().saturating_sub(1));
         let cy = (editor_area.y + rel_y).min(editor_area.bottom().saturating_sub(1));
+        if app.mode == Mode::Insert {
+            draw_completion_popup(frame, app, editor_area, gutter_w, cx, cy);
+        }
         frame.set_cursor_position((cx, cy));
     }
 }
@@ -126,7 +127,14 @@ fn draw_editor(frame: &mut Frame, app: &App, hl: &mut Highlighter, area: Rect, d
         let mut spans = Vec::new();
         if gutter_w > 0 {
             let ns = if is_cur { bold_sty(TN_YELLOW, line_bg) } else { sty(FG_GUTTER, BG_MAIN) };
-            spans.push(Span::styled(format!("{:>w$} │ ", row_idx + 1, w = digits), ns));
+            spans.push(Span::styled(format!("{:>w$}", row_idx + 1, w = digits), ns));
+            let (mark, mstyle) = match app.lint.per_line.get(row_idx).and_then(Option::as_ref) {
+                Some(i) if i.kind == LintKind::Error => (" ✖ ", bold_sty(TN_RED, line_bg)),
+                Some(i) if i.kind == LintKind::Warn => (" ▲ ", bold_sty(TN_YELLOW, line_bg)),
+                Some(_) => (" · ", sty(TN_CYAN, line_bg)),
+                None => (" │ ", sty(FG_GUTTER, line_bg)),
+            };
+            spans.push(Span::styled(mark, mstyle));
         }
         let tokens = highlighted.get(row_idx).map(Vec::as_slice).unwrap_or(&[]);
         build_code_spans(&mut spans, &app.buffer.lines[row_idx], tokens, app, row_idx, q_len, code_w, line_bg);
@@ -137,31 +145,16 @@ fn draw_editor(frame: &mut Frame, app: &App, hl: &mut Highlighter, area: Rect, d
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_code_spans(
-    spans: &mut Vec<Span<'static>>,
-    raw_line: &str,
-    tokens: &[StyledToken],
-    app: &App,
-    row_idx: usize,
-    q_len: usize,
-    code_w: usize,
-    line_bg: Color,
-) {
-    if code_w == 0 || raw_line.is_empty() {
-        return;
-    }
+fn build_code_spans(spans: &mut Vec<Span<'static>>, raw_line: &str, tokens: &[StyledToken], app: &App, row_idx: usize, q_len: usize, code_w: usize, line_bg: Color) {
+    if code_w == 0 || raw_line.is_empty() { return; }
     let mut fg_chars = Vec::with_capacity(raw_line.len());
-    for tok in tokens {
-        tok.text.chars().for_each(|_| fg_chars.push(tok.fg));
-    }
+    for tok in tokens { tok.text.chars().for_each(|_| fg_chars.push(tok.fg)); }
 
     let (start_v, end_v) = (app.scroll_col, app.scroll_col + code_w);
     let (mut cur_v, mut run_text, mut run_style) = (0usize, String::new(), None);
 
     for (c_idx, ch) in raw_line.chars().enumerate() {
-        let fg = fg_chars.get(c_idx).copied().flatten()
-            .map(|(r, g, b)| Color::Rgb(r, g, b))
-            .unwrap_or(FG_TEXT);
+        let fg = fg_chars.get(c_idx).copied().flatten().map(|(r, g, b)| Color::Rgb(r, g, b)).unwrap_or(FG_TEXT);
         let style = match search_hit_kind(app, row_idx, c_idx, q_len) {
             Some(true) => bold_sty(FG_DARK, TN_YELLOW),
             Some(false) => sty(FG_TEXT, TN_MATCH_BG),
@@ -169,34 +162,22 @@ fn build_code_spans(
         };
         if ch == '\t' {
             for _ in 0..4 {
-                if cur_v >= start_v && cur_v < end_v {
-                    push_run(spans, &mut run_text, &mut run_style, ' ', style);
-                }
+                if cur_v >= start_v && cur_v < end_v { push_run(spans, &mut run_text, &mut run_style, ' ', style); }
                 cur_v += 1;
             }
         } else {
             let w = char_display_width(ch);
-            if cur_v + w > start_v && cur_v < end_v {
-                push_run(spans, &mut run_text, &mut run_style, ch, style);
-            }
+            if cur_v + w > start_v && cur_v < end_v { push_run(spans, &mut run_text, &mut run_style, ch, style); }
             cur_v += w;
         }
-        if cur_v >= end_v {
-            break;
-        }
+        if cur_v >= end_v { break; }
     }
     if !run_text.is_empty() {
         spans.push(Span::styled(run_text, run_style.unwrap_or_default()));
     }
 }
 
-fn push_run(
-    spans: &mut Vec<Span<'static>>,
-    run_text: &mut String,
-    run_style: &mut Option<Style>,
-    ch: char,
-    style: Style,
-) {
+fn push_run(spans: &mut Vec<Span<'static>>, run_text: &mut String, run_style: &mut Option<Style>, ch: char, style: Style) {
     if run_style.is_some() && *run_style != Some(style) && !run_text.is_empty() {
         spans.push(Span::styled(std::mem::take(run_text), run_style.unwrap_or_default()));
     }
@@ -205,13 +186,42 @@ fn push_run(
 }
 
 fn search_hit_kind(app: &App, row: usize, col: usize, q_len: usize) -> Option<bool> {
-    if q_len == 0 {
-        return None;
-    }
+    if q_len == 0 { return None; }
     let s = app.search.as_ref()?;
     s.matches.iter().enumerate()
         .find(|(_, m)| m.row == row && col >= m.col && col < m.col + q_len)
         .map(|(i, _)| i == s.current)
+}
+
+fn draw_completion_popup(frame: &mut Frame, app: &App, area: Rect, gutter_w: usize, cx: u16, cy: u16) {
+    let Some(menu) = &app.completion else { return };
+    if menu.items.is_empty() || area.height < 3 || area.width < 14 { return; }
+
+    let max_w = menu.items.iter().map(|i| char_len(&i.text)).max().unwrap_or(8);
+    let w = ((max_w + 9) as u16).min(area.width.saturating_sub(2)).max(12);
+    let h = (menu.items.len() as u16).min(area.height.saturating_sub(1)).max(1);
+
+    let start_vcol = app.buffer.lines.get(app.buffer.cursor.row)
+        .map(|l| visual_col_for_char_idx(l, menu.prefix_start_col))
+        .unwrap_or(0);
+    let anchor_x = area.x.saturating_add(gutter_w.saturating_add(start_vcol.saturating_sub(app.scroll_col)) as u16);
+    let x = anchor_x.min(area.right().saturating_sub(w)).min(cx);
+    let y = if cy + 1 + h <= area.bottom() { cy + 1 } else { cy.saturating_sub(h) };
+    let rect = Rect::new(x, y, w, h);
+
+    frame.render_widget(Clear, rect);
+    let label_w = (w as usize).saturating_sub(7);
+    let items: Vec<ListItem> = menu.items.iter().take(h as usize).enumerate().map(|(idx, item)| {
+        let tag = if item.from_buffer { "buf" } else { "kw " };
+        let txt: String = item.text.chars().take(label_w).collect();
+        let line = format!(" {:<lw$} {tag} ", txt, lw = label_w);
+        if idx == menu.selected {
+            ListItem::new(Span::styled(line, bold_sty(FG_DARK, TN_BLUE)))
+        } else {
+            ListItem::new(Span::styled(line, sty(FG_TEXT, BG_POPUP)))
+        }
+    }).collect();
+    frame.render_widget(List::new(items).style(sty(FG_TEXT, BG_POPUP)), rect);
 }
 
 fn draw_bottom_bar(frame: &mut Frame, app: &App, area: Rect) -> Option<u16> {
@@ -253,12 +263,26 @@ fn draw_bottom_bar(frame: &mut Frame, app: &App, area: Rect) -> Option<u16> {
         .unwrap_or_else(|| "[sin nombre]".into());
     let icon = nerd_icon(&file);
     let dirty = if app.buffer.dirty { " [+]" } else { "" };
-    let info = format!(" │ Ln {}, Col {} │ {}", app.buffer.cursor.row + 1, app.buffer.cursor.col + 1, app.status);
+    let (lint_txt, lint_col) = if app.lint.errors > 0 {
+        (format!(" ✖ {} ▲ {}", app.lint.errors, app.lint.warnings), TN_RED)
+    } else if app.lint.warnings > 0 {
+        (format!(" ▲ {}", app.lint.warnings), TN_YELLOW)
+    } else {
+        (" ✓".to_string(), TN_GREEN)
+    };
+    let msg = app.lint.per_line.get(app.buffer.cursor.row).and_then(Option::as_ref)
+        .filter(|i| i.kind >= LintKind::Warn)
+        .map(|i| i.message.as_str())
+        .unwrap_or(&app.status);
+    let pos = format!(" │ Ln {}, Col {} │ {msg}", app.buffer.cursor.row + 1, app.buffer.cursor.col + 1);
+
     let line = Line::from(vec![
         Span::styled(badge, bold_sty(FG_DARK, bg)),
         Span::styled(format!(" {icon} {file}"), bold_sty(FG_TEXT, BG_BAR)),
         Span::styled(dirty, bold_sty(TN_YELLOW, BG_BAR)),
-        Span::styled(info, sty(FG_DIM, BG_BAR)),
+        Span::styled(format!(" │ {}", app.fmt_cfg.badge()), sty(TN_CYAN, BG_BAR)),
+        Span::styled(lint_txt, bold_sty(lint_col, BG_BAR)),
+        Span::styled(pos, sty(FG_DIM, BG_BAR)),
     ]);
     frame.render_widget(Paragraph::new(line).style(Style::default().bg(BG_BAR)), area);
     None
@@ -266,9 +290,7 @@ fn draw_bottom_bar(frame: &mut Frame, app: &App, area: Rect) -> Option<u16> {
 
 fn draw_picker_overlay(frame: &mut Frame, app: &App, area: Rect) {
     let Some(picker) = &app.picker else { return };
-    if area.width < 12 || area.height < 5 {
-        return;
-    }
+    if area.width < 12 || area.height < 5 { return; }
     let popup = centered_rect(area, 72, 70);
     frame.render_widget(Clear, popup);
     let block = Block::default()
@@ -278,9 +300,7 @@ fn draw_picker_overlay(frame: &mut Frame, app: &App, area: Rect) {
         .style(sty(FG_TEXT, BG_POPUP));
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
-    if inner.height < 2 || inner.width < 4 {
-        return;
-    }
+    if inner.height < 2 || inner.width < 4 { return; }
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(1), Constraint::Min(1)])
@@ -309,21 +329,20 @@ fn draw_picker_overlay(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_help_overlay(frame: &mut Frame, area: Rect) {
-    if area.width < 20 || area.height < 8 {
-        return;
-    }
-    let popup = centered_rect(area, 74, 76);
+    if area.width < 20 || area.height < 8 { return; }
+    let popup = centered_rect(area, 76, 80);
     frame.render_widget(Clear, popup);
     let lines = vec![
         Line::from(Span::styled(" Pasar de revisar a escribir", bold_sty(TN_GREEN, BG_POPUP))),
-        Line::from("  i / a      Escribir en el cursor / después del cursor"),
-        Line::from("  I / A      Escribir al inicio útil / al final de la línea"),
-        Line::from("  o / O      Abrir línea nueva abajo / arriba y escribir"),
-        Line::from("  Esc        Volver a modo Normal (revisión)"),
+        Line::from("  i / a / I / A  Escribir en cursor / después / inicio / final"),
+        Line::from("  o / O          Abrir línea abajo / arriba con sangría automática"),
+        Line::from("  Tab / S-Tab    Aceptar autocompletado o sangría / Des-indentar"),
+        Line::from("  Ctrl+Espacio   Abrir / rotar sugerencias de autocompletado"),
         Line::from(""),
-        Line::from(Span::styled(" Guardar y salir sin malabares", bold_sty(TN_YELLOW, BG_POPUP))),
-        Line::from("  Ctrl+S     Guardar al instante (en Normal o Insert)"),
-        Line::from("  q          Salir (confirma con q / y / ! si hay cambios)"),
+        Line::from(Span::styled(" Formato, convención y guardado", bold_sty(TN_YELLOW, BG_POPUP))),
+        Line::from("  Ctrl+S         Guardar al instante limpiando sangría y espacios"),
+        Line::from("  Alt+F          Formatear archivo (rustfmt / biome / prettier / interno)"),
+        Line::from("  q              Salir (confirma con q / y / ! si hay cambios)"),
         Line::from(""),
         Line::from(Span::styled(" Navegación, edición rápida y búsqueda", bold_sty(TN_CYAN, BG_POPUP))),
         Line::from("  h j k l / ←↓↑→  Mover   │  w / b       Saltar palabra"),
@@ -352,11 +371,7 @@ fn visual_col_for_char_idx(line: &str, char_idx: usize) -> usize {
 }
 
 fn char_display_width(ch: char) -> usize {
-    if ch == '\t' {
-        4
-    } else if ch.is_ascii() {
-        usize::from(!ch.is_ascii_control())
-    } else {
+    if ch == '\t' { 4 } else if ch.is_ascii() { usize::from(!ch.is_ascii_control()) } else {
         let mut buf = [0u8; 4];
         Span::raw(ch.encode_utf8(&mut buf) as &str).width()
     }
@@ -372,10 +387,8 @@ mod tests {
     fn live_resize_tabs_emojis_and_350_lines_never_panic() {
         let mut app = App::new(std::env::temp_dir(), None).unwrap();
         app.buffer.lines = (0..360).map(|i| format!("\tfn línea_{i}() {{ let s = \"🚀 ñ\"; }}")).collect();
-        app.buffer.cursor.row = 345;
-        app.buffer.cursor.col = 12;
+        app.buffer.cursor = crate::buffer::Cursor { row: 345, col: 12 };
         let mut hl = Highlighter::new();
-
         for (w, h) in [(80, 24), (12, 3), (1, 1), (0, 0), (120, 40)] {
             let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
             term.draw(|f| draw(f, &mut app, &mut hl)).unwrap();
