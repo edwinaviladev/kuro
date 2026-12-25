@@ -29,6 +29,9 @@ No busca ser un clon pesado de Vim ni un IDE complejo: se enfoca exclusivamente 
 - **Autocompletado ligero + autocierre de pares y etiquetas HTML**:
   - Popup flotante instantáneo en modo `Insert` con símbolos del propio archivo (`buf`) y vocabulario de **JS/TS, HTML, CSS/SCSS y Rust** (`kw`, incluyendo propiedades CSS con guiones como `justify-content`, `flex-direction`, `background-color`), aceptando con `Tab` (o `Ctrl+Espacio`).
   - Autocierre inteligente de `{}`, `()`, `[]`, `""`, `''`, `` `` `` y **etiquetas HTML** (escribir `<section>` inserta `</section>` automáticamente).
+- **Terminal híbrida integrada (`Ctrl+T` / `!`)**:
+  - **Cajón integrado Tokyo Night**: ejecuta comandos rápidos en segundo plano (`git status`, `cargo test`, `npm i`, `cd ...`, `clear`) con salida en vivo, historial (`↑`/`↓`), scroll (`PageUp`/`PageDown` o `Alt+↑`/`↓`) y cancelación con `Ctrl+C`, sin congelar el editor y refrescando `Ctrl+P` al terminar.
+  - **Modo interactivo en pantalla completa**: escribe `shell` (o antepón `!`, ej. `!npm run dev`, `!git add -p`) para ceder temporalmente la terminal real al proceso (con soporte completo de colores e input interactivo) y volver exactamente donde estabas al salir.
 - **Iconos para `JetBrainsMono Nerd Font`**:
   - Iconos automáticos por lenguaje en la barra de estado y en el selector `Ctrl+P`.
 
@@ -95,6 +98,7 @@ En aplicaciones TUI, la fuente tipográfica la renderiza tu emulador de terminal
 | `dd` | Borrar la línea actual |
 | `u` / `Ctrl+R` | Deshacer / rehacer (historial de hasta 200 pasos) |
 | `Ctrl+P` | Abrir buscador de archivos del proyecto |
+| `Ctrl+T` / `!` | Abrir / ocultar terminal integrada (`!cmd` o `shell` para modo interactivo) |
 | `/` | Buscar texto dentro del archivo actual |
 | `n` / `N` | Saltar a la siguiente / anterior coincidencia |
 | `Ctrl+S` | Guardar archivo al instante (normaliza sangría y espacios finales) |
@@ -110,6 +114,7 @@ En aplicaciones TUI, la fuente tipográfica la renderiza tu emulador de terminal
 | `Esc` | Volver a modo `Normal` / cerrar buscador o ayuda |
 | `Ctrl+S` | Guardar al instante sin salir de `Insert` |
 | `Ctrl+P` | Abrir buscador de archivos directamente |
+| `Ctrl+T` | Abrir u ocultar el cajón de terminal integrada |
 | `Enter` | Nueva línea en `Insert` / abrir archivo en `Ctrl+P` / fijar búsqueda en `/` |
 | `Backspace` / `Supr` | Borrar carácter anterior / siguiente (une líneas en extremos) |
 | `Flechas` / `Home` / `End` | Mover el cursor libremente dentro de `Insert` |
@@ -122,17 +127,18 @@ En aplicaciones TUI, la fuente tipográfica la renderiza tu emulador de terminal
 
 ## Arquitectura
 
-`kuro` mantiene una arquitectura compacta y estricta de **8 módulos** sin dependencias innecesarias:
+`kuro` mantiene una arquitectura compacta y estricta de **9 módulos** sin dependencias innecesarias:
 
 ```text
 src/
-├── main.rs        # Inicialización de terminal, panic hook, CLI y bucle de eventos
+├── main.rs        # Inicialización de terminal, panic hook, sesiones interactivas y bucle
 ├── app.rs         # Máquina de estados (Normal, Insert, Picker, Search) y undo/redo
 ├── buffer.rs      # Buffer UTF-8 indexado por carácter (char), snapshots y guardado atómico
 ├── fs_index.rs    # Escaneo del proyecto con `ignore` y filtrado fuzzy de rutas
 ├── highlight.rs   # Motor `syntect`, gramática JS/TS/TSX, tema Tokyo Night y caché por versión
 ├── format.rs      # Lectura de .editorconfig, auto-indentación, formateador Alt+F y micro-linter
 ├── complete.rs    # Autocompletado ligero en memoria (buffer + keywords) y autocierre de pares
+├── term.rs        # Cajón de terminal en segundo plano + desvío a subshell interactiva real
 └── ui.rs          # Renderizado en `ratatui`, diagnósticos en gutter, popup e iconos Nerd Font
 ```
 

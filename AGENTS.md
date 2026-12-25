@@ -4,15 +4,15 @@ Este repositorio contiene **kuro** (crate `kuro_ed`), un editor de texto minimal
 
 ## 1. Filosofía de producto
 
-- **Minimalismo enfocado**: edición rápida de texto, resaltado de sintaxis Tokyo Night, buscador de archivos del proyecto, convenciones de formato (`.editorconfig` + micro-linter ligero) y autocompletado ligero en memoria sin servidores LSP pesados. No añadir clientes LSP externos, plugins complejos, múltiples paneles ni árboles laterales.
+- **Minimalismo enfocado**: edición rápida de texto, resaltado de sintaxis Tokyo Night, buscador de archivos del proyecto, convenciones de formato (`.editorconfig` + micro-linter ligero), autocompletado ligero en memoria y terminal rápida integrada (`Ctrl+T` / `!`) sin servidores LSP pesados ni librerías PTY externas. No añadir clientes LSP externos, plugins complejos ni árboles laterales.
 - **Más fácil que Vim clásico**:
   - Pasar de revisar (`Normal`) a escribir (`Insert`) debe ser inmediato (`i`, `a`, `I`, `A`, `o`, `O`, con `$` posicionando al final real de la línea).
   - Guardar debe ser instantáneo con `Ctrl+S` desde `Normal` o `Insert` (normalizando sangría/espacios y ofreciendo `GUARDAR COMO` si `buffer.path == None`).
 
 ## 2. Reglas de ingeniería (estrictas)
 
-1. **Arquitectura modular de 8 módulos pequeños en `src/`**:
-   - `src/main.rs`, `src/app.rs`, `src/buffer.rs`, `src/fs_index.rs`, `src/highlight.rs`, `src/format.rs`, `src/complete.rs`, `src/ui.rs`.
+1. **Arquitectura modular de 9 módulos pequeños en `src/`**:
+   - `src/main.rs`, `src/app.rs`, `src/buffer.rs`, `src/fs_index.rs`, `src/highlight.rs`, `src/format.rs`, `src/complete.rs`, `src/term.rs`, `src/ui.rs`.
    - No crear módulos adicionales ni `lib.rs` salvo instrucción explícita del usuario.
    - Mantener cada archivo por debajo de **~350–400 líneas**; si un módulo se acerca al límite, simplificar o refactorizar antes de añadir funcionalidad.
 2. **Dependencias congeladas (`Cargo.toml`)**:
