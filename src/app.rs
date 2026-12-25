@@ -7,6 +7,7 @@ use crate::complete::{self, CompletionMenu};
 use crate::format::{self, FormatConfig, LintReport};
 use crate::fs_index::{rel_display, FileIndex};
 use crate::highlight::Highlighter;
+use crate::term::TermPanel;
 
 const MAX_HISTORY: usize = 200;
 const PICKER_LIMIT: usize = 50;
@@ -24,24 +25,14 @@ pub struct SearchState { pub query: String, pub matches: Vec<SearchMatch>, pub c
 struct Flags { pending_quit: bool, pending_open: Option<String>, pending_d: bool, rescan_needed: bool, lint_cache: Option<(u64, Option<usize>)> }
 
 pub struct App {
-    pub mode: Mode,
-    pub buffer: TextBuffer,
-    pub scroll_row: usize,
-    pub picker: Option<PickerState>,
-    pub search: Option<SearchState>,
-    pub undo_stack: Vec<BufferSnapshot>,
-    pub redo_stack: Vec<BufferSnapshot>,
-    pub status: String,
-    pub should_quit: bool,
-    pub(crate) root: PathBuf,
-    pub(crate) scroll_col: usize,
-    pub(crate) show_help: bool,
-    pub(crate) save_as: Option<String>,
-    pub(crate) fmt_cfg: FormatConfig,
-    pub(crate) lint: LintReport,
-    pub(crate) completion: Option<CompletionMenu>,
-    needs_snapshot: bool,
-    flags: Flags,
+    pub mode: Mode, pub buffer: TextBuffer, pub scroll_row: usize,
+    pub picker: Option<PickerState>, pub search: Option<SearchState>,
+    pub undo_stack: Vec<BufferSnapshot>, pub redo_stack: Vec<BufferSnapshot>,
+    pub status: String, pub should_quit: bool,
+    pub(crate) root: PathBuf, pub(crate) scroll_col: usize, pub(crate) show_help: bool,
+    pub(crate) save_as: Option<String>, pub(crate) fmt_cfg: FormatConfig,
+    pub(crate) lint: LintReport, pub(crate) completion: Option<CompletionMenu>,
+    pub(crate) term: TermPanel, needs_snapshot: bool, flags: Flags,
 }
 
 impl App {
@@ -50,21 +41,23 @@ impl App {
             Some(p) => {
                 let res = if p.is_absolute() || p.exists() { p } else { root.join(&p) };
                 let lbl = rel_display(&root, &res);
-                if res.exists() { (TextBuffer::from_file(&res)?, format!("{lbl} — i escribir • Ctrl+S guardar • Alt+F formato")) }
-                else { (TextBuffer::empty(Some(res)), format!("[Nuevo] {lbl} — i escribir • Ctrl+S guardar")) }
+                if res.exists() { (TextBuffer::from_file(&res)?, format!("{lbl} — i escribir • Ctrl+S guardar • Ctrl+T terminal")) }
+                else { (TextBuffer::empty(Some(res)), format!("[Nuevo] {lbl} — i escribir • Ctrl+S guardar • Ctrl+T terminal")) }
             }
-            None => (TextBuffer::empty(None), "Listo — i escribir • Ctrl+P archivos • Ctrl+S guardar • ? ayuda".into()),
+            None => (TextBuffer::empty(None), "Listo — i escribir • Ctrl+P archivos • Ctrl+T terminal • ? ayuda".into()),
         };
         let fmt_cfg = FormatConfig::resolve(&root, buffer.path.as_deref());
+        let term = TermPanel::new(root.clone());
         Ok(Self {
             mode: Mode::Normal, buffer, scroll_row: 0, picker: None, search: None,
             undo_stack: Vec::new(), redo_stack: Vec::new(), status, should_quit: false, root, scroll_col: 0,
-            show_help: false, save_as: None, fmt_cfg, lint: LintReport::default(), completion: None, needs_snapshot: true, flags: Flags::default(),
+            show_help: false, save_as: None, fmt_cfg, lint: LintReport::default(), completion: None, term, needs_snapshot: true, flags: Flags::default(),
         })
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, index: &FileIndex, hl: &mut Highlighter) -> Result<()> {
         if key.kind != KeyEventKind::Press { return Ok(()); }
+        if self.term.visible { self.term.handle_key(key); return Ok(()); }
         if self.save_as.is_some() { return self.on_save_as(key, hl); }
         match self.mode {
             Mode::Normal => self.on_normal(key, index, hl),
@@ -85,8 +78,8 @@ impl App {
     pub fn redo(&mut self) { self.step_history(false); }
     pub fn find_next(&mut self) { self.jump_search(Some(true)); }
     pub fn find_prev(&mut self) { self.jump_search(Some(false)); }
-    pub(crate) fn is_typing_mode(&self) -> bool { self.save_as.is_some() || matches!(self.mode, Mode::Insert | Mode::Picker | Mode::Search) }
-    pub(crate) fn take_rescan_needed(&mut self) -> bool { std::mem::take(&mut self.flags.rescan_needed) }
+    pub(crate) fn is_typing_mode(&self) -> bool { self.term.visible || self.save_as.is_some() || matches!(self.mode, Mode::Insert | Mode::Picker | Mode::Search) }
+    pub(crate) fn take_rescan_needed(&mut self) -> bool { std::mem::take(&mut self.flags.rescan_needed) || std::mem::take(&mut self.term.rescan_needed) }
     fn file_ext(&self) -> String { self.buffer.path.as_deref().and_then(|p| p.extension()).and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase() }
     fn refresh_format_config(&mut self) { self.fmt_cfg = FormatConfig::resolve(&self.root, self.buffer.path.as_deref()); self.flags.lint_cache = None; }
 
@@ -152,6 +145,7 @@ impl App {
             match key.code {
                 KeyCode::Char('s' | 'S') => self.trigger_save(hl),
                 KeyCode::Char('p' | 'P') => self.open_picker(index),
+                KeyCode::Char('t' | 'T') => self.term.toggle(),
                 KeyCode::Char('r' | 'R') => self.redo(),
                 KeyCode::Char('u' | 'U') => self.buffer.move_cursor(-15, 0),
                 KeyCode::Char('d' | 'D') => self.buffer.move_cursor(15, 0),
@@ -163,6 +157,7 @@ impl App {
         if self.apply_nav_key(key.code).is_some() { return Ok(()); }
         match key.code {
             KeyCode::BackTab => { self.force_checkpoint(); format::outdent_line(&mut self.buffer, self.fmt_cfg); }
+            KeyCode::Char('!') => self.term.toggle(),
             KeyCode::Char('h') => self.buffer.move_cursor(0, -1),
             KeyCode::Char('j') => self.buffer.move_cursor(1, 0),
             KeyCode::Char('k') => self.buffer.move_cursor(-1, 0),
@@ -205,6 +200,7 @@ impl App {
             match key.code {
                 KeyCode::Char('s' | 'S') => { self.completion = None; self.trigger_save(hl); }
                 KeyCode::Char('p' | 'P') => { self.completion = None; self.open_picker(index); }
+                KeyCode::Char('t' | 'T') => { self.completion = None; self.term.toggle(); }
                 KeyCode::Char(' ' | 'n' | 'N') => {
                     if let Some(m) = &mut self.completion { m.selected = (m.selected + 1) % m.items.len(); }
                     else { self.completion = complete::compute_completions(&self.buffer, true); }
@@ -228,7 +224,7 @@ impl App {
             return Ok(());
         }
         match key.code {
-            KeyCode::Esc => { (self.mode, self.completion) = (Mode::Normal, None); self.status = "Modo Normal — Ctrl+S guardar • Alt+F formato • i escribir".into(); }
+            KeyCode::Esc => { (self.mode, self.completion) = (Mode::Normal, None); self.status = "Modo Normal — Ctrl+S guardar • Ctrl+T terminal • i escribir".into(); }
             KeyCode::Enter => { self.checkpoint(); self.completion = None; format::insert_smart_newline(&mut self.buffer, self.fmt_cfg); self.needs_snapshot = true; }
             KeyCode::Backspace => {
                 let join = self.buffer.cursor.col == 0 && self.buffer.cursor.row > 0;
@@ -336,7 +332,7 @@ impl App {
 
     fn enter_insert(&mut self) {
         (self.mode, self.needs_snapshot, self.completion) = (Mode::Insert, true, None);
-        self.status = "-- INSERT -- (Tab autocompletar/sangría • Ctrl+S guardar • Esc Normal)".into();
+        self.status = "-- INSERT -- (Tab autocompletar/sangría • Ctrl+S guardar • Ctrl+T terminal)".into();
     }
 
     fn force_checkpoint(&mut self) { self.needs_snapshot = true; self.checkpoint(); }

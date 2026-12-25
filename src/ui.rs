@@ -31,20 +31,11 @@ fn sty(fg: Color, bg: Color) -> Style { Style::default().fg(fg).bg(bg) }
 fn bold_sty(fg: Color, bg: Color) -> Style { Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD) }
 
 fn nerd_icon(path_str: &str) -> &'static str {
-    let ext = Path::new(path_str).extension().and_then(|e| e.to_str()).unwrap_or("");
-    match ext.to_ascii_lowercase().as_str() {
-        "rs" => "\u{e7a8}",
-        "ts" | "mts" | "cts" => "\u{e628}",
-        "js" | "mjs" | "cjs" => "\u{e781}",
-        "tsx" | "jsx" => "\u{e7ba}",
-        "json" => "\u{e60b}",
-        "md" => "\u{e73e}",
-        "toml" | "yaml" | "yml" => "\u{e615}",
-        "html" | "htm" => "\u{e736}",
-        "css" => "\u{e749}",
-        "scss" => "\u{e758}",
-        "py" => "\u{e73c}",
-        _ => "\u{f15c}",
+    match Path::new(path_str).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
+        "rs" => "\u{e7a8}", "ts" | "mts" | "cts" => "\u{e628}", "js" | "mjs" | "cjs" => "\u{e781}",
+        "tsx" | "jsx" => "\u{e7ba}", "json" => "\u{e60b}", "md" => "\u{e73e}",
+        "toml" | "yaml" | "yml" => "\u{e615}", "html" | "htm" => "\u{e736}",
+        "css" => "\u{e749}", "scss" => "\u{e758}", "py" => "\u{e73c}", _ => "\u{f15c}",
     }
 }
 
@@ -52,7 +43,7 @@ pub fn draw(frame: &mut ratatui::Frame, app: &mut App, highlighter: &mut Highlig
     let area = frame.area();
     if area.width == 0 || area.height == 0 { return; }
 
-    let (editor_area, bar_area) = if area.height == 1 {
+    let (main_area, bar_area) = if area.height == 1 {
         (Rect::new(area.x, area.y, area.width, 0), area)
     } else {
         let chunks = Layout::default()
@@ -60,6 +51,18 @@ pub fn draw(frame: &mut ratatui::Frame, app: &mut App, highlighter: &mut Highlig
             .constraints([Constraint::Min(1), Constraint::Length(1)])
             .split(area);
         (chunks[0], chunks[1])
+    };
+
+    let (editor_area, term_area) = if app.term.visible && main_area.height >= 7 {
+        let split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
+            .split(main_area);
+        (split[0], Some(split[1]))
+    } else if app.term.visible && main_area.height >= 3 {
+        (Rect::new(main_area.x, main_area.y, main_area.width, 0), Some(main_area))
+    } else {
+        (main_area, None)
     };
 
     let viewport_h = editor_area.height as usize;
@@ -85,19 +88,15 @@ pub fn draw(frame: &mut ratatui::Frame, app: &mut App, highlighter: &mut Highlig
     if viewport_h > 0 {
         draw_editor(frame, app, highlighter, editor_area, digits, gutter_w, code_w);
     }
-
+    let term_cursor = term_area.and_then(|ta| crate::term::draw_panel(frame, &app.term, &app.root, ta));
     let bar_cx = draw_bottom_bar(frame, app, bar_area);
 
-    if app.mode == Mode::Picker {
-        draw_picker_overlay(frame, app, area);
-        return;
-    }
-    if app.show_help {
-        draw_help_overlay(frame, area);
-        return;
-    }
+    if app.mode == Mode::Picker { draw_picker_overlay(frame, app, area); return; }
+    if app.show_help { draw_help_overlay(frame, area); return; }
 
-    if let Some(cx) = bar_cx {
+    if let Some((tx, ty)) = term_cursor {
+        frame.set_cursor_position((tx, ty));
+    } else if let Some(cx) = bar_cx {
         frame.set_cursor_position((cx.min(bar_area.right().saturating_sub(1)), bar_area.y));
     } else if viewport_h > 0 && code_w > 0 {
         let rel_y = cur_row.saturating_sub(app.scroll_row) as u16;
@@ -342,6 +341,7 @@ fn draw_help_overlay(frame: &mut Frame, area: Rect) {
         Line::from(Span::styled(" Formato, convención y guardado", bold_sty(TN_YELLOW, BG_POPUP))),
         Line::from("  Ctrl+S         Guardar al instante limpiando sangría y espacios"),
         Line::from("  Alt+F          Formatear archivo (rustfmt / biome / prettier / interno)"),
+        Line::from("  Ctrl+T / !     Abrir terminal integrada (!cmd o shell = interactiva)"),
         Line::from("  q              Salir (confirma con q / y / ! si hay cambios)"),
         Line::from(""),
         Line::from(Span::styled(" Navegación, edición rápida y búsqueda", bold_sty(TN_CYAN, BG_POPUP))),

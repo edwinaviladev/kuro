@@ -4,10 +4,13 @@ mod complete;
 mod format;
 mod fs_index;
 mod highlight;
+mod term;
 mod ui;
 
 use std::io::{self, Stdout};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
 
 use anyhow::Result;
 use crossterm::cursor::{SetCursorStyle, Show};
@@ -18,6 +21,19 @@ use crossterm::terminal::{
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
+
+#[cfg(windows)]
+extern "system" {
+    fn SetConsoleCtrlHandler(
+        handler: Option<unsafe extern "system" fn(u32) -> i32>,
+        add: i32,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn ignore_ctrl_c(_ctrl_type: u32) -> i32 {
+    1
+}
 
 fn restore_terminal() {
     let _ = disable_raw_mode();
@@ -44,7 +60,10 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if matches!(first_arg.as_deref(), Some("-h" | "--help")) {
-        println!("kuro {} — Editor minimalista en terminal (Tokyo Night)\nUso: kuro [ruta_del_archivo]", env!("CARGO_PKG_VERSION"));
+        println!(
+            "kuro {} — Editor minimalista en terminal (Tokyo Night)\nUso: kuro [ruta_del_archivo]",
+            env!("CARGO_PKG_VERSION")
+        );
         return Ok(());
     }
 
@@ -83,11 +102,28 @@ fn run_loop(
     app: &mut app::App,
     mut file_index: fs_index::FileIndex,
     highlighter: &mut highlight::Highlighter,
-    root: &std::path::Path,
+    root: &Path,
 ) -> Result<()> {
     let mut last_typing_cursor: Option<bool> = None;
 
     while !app.should_quit {
+        let _ = app.term.poll();
+
+        if let Some(req) = app.term.take_interactive() {
+            run_interactive_session(terminal, &req)?;
+            last_typing_cursor = None;
+            if let Ok(updated) = fs_index::FileIndex::scan(root) {
+                file_index = updated;
+            }
+            continue;
+        }
+
+        if app.take_rescan_needed() {
+            if let Ok(updated) = fs_index::FileIndex::scan(root) {
+                file_index = updated;
+            }
+        }
+
         let typing = app.is_typing_mode();
         if last_typing_cursor != Some(typing) {
             let style = if typing {
@@ -101,20 +137,69 @@ fn run_loop(
 
         terminal.draw(|frame| ui::draw(frame, app, highlighter))?;
 
-        match event::read()? {
-            Event::Key(key) if key.kind == KeyEventKind::Press => {
-                app.handle_key(key, &file_index, highlighter)?;
-                if app.take_rescan_needed() {
-                    if let Ok(updated) = fs_index::FileIndex::scan(root) {
-                        file_index = updated;
-                    }
+        let has_event = if app.term.is_running() {
+            event::poll(Duration::from_millis(40))?
+        } else {
+            true
+        };
+
+        if has_event {
+            if let Event::Key(key) = event::read()? {
+                if key.kind == KeyEventKind::Press {
+                    app.handle_key(key, &file_index, highlighter)?;
                 }
             }
-            Event::Resize(_, _) => {}
-            _ => {}
         }
     }
 
+    Ok(())
+}
+
+fn run_interactive_session(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    req: &term::InteractiveRequest,
+) -> Result<()> {
+    restore_terminal();
+    match &req.command {
+        Some(cmd) => println!(
+            "\x1b[36m── kuro terminal interactiva ({}) ──\x1b[0m\n\x1b[90m❯ {cmd}\x1b[0m\n",
+            req.cwd.display()
+        ),
+        None => println!(
+            "\x1b[36m── kuro subshell ({}) — escribe 'exit' para volver al editor ──\x1b[0m\n",
+            req.cwd.display()
+        ),
+    }
+
+    #[cfg(windows)]
+    unsafe {
+        SetConsoleCtrlHandler(Some(ignore_ctrl_c), 1);
+    }
+
+    let mut proc = term::build_interactive_shell(req);
+    let status = proc
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status();
+
+    #[cfg(windows)]
+    unsafe {
+        SetConsoleCtrlHandler(Some(ignore_ctrl_c), 0);
+    }
+
+    if let Err(err) = status {
+        eprintln!("\nError al ejecutar comando interactivo: {err}");
+    }
+    if req.pause_after {
+        println!("\n\x1b[90m── Proceso terminado. Pulsa Enter para volver a kuro... ──\x1b[0m");
+        let mut buf = String::new();
+        let _ = io::stdin().read_line(&mut buf);
+    }
+
+    enable_raw_mode()?;
+    execute!(terminal.backend_mut(), EnterAlternateScreen)?;
+    terminal.clear()?;
     Ok(())
 }
 
@@ -176,6 +261,12 @@ mod tests {
         press(&mut app, KeyCode::Char('p'), KeyModifiers::CONTROL, &full_idx, &mut hl);
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE, &full_idx, &mut hl);
         assert_eq!((app.buffer.cursor.row, app.buffer.cursor.col, app.scroll_row), (0, 0, 0));
+
+        // Ctrl+T abre y oculta el panel de terminal integrada
+        press(&mut app, KeyCode::Char('t'), KeyModifiers::CONTROL, &empty_idx, &mut hl);
+        assert!(app.term.visible);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE, &empty_idx, &mut hl);
+        assert!(!app.term.visible);
 
         for _ in 0..210 {
             press(&mut app, KeyCode::Char('o'), KeyModifiers::NONE, &empty_idx, &mut hl);
