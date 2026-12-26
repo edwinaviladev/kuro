@@ -9,7 +9,6 @@ mod ui;
 
 use std::io::{self, Stdout};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -21,19 +20,6 @@ use crossterm::terminal::{
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
-
-#[cfg(windows)]
-extern "system" {
-    fn SetConsoleCtrlHandler(
-        handler: Option<unsafe extern "system" fn(u32) -> i32>,
-        add: i32,
-    ) -> i32;
-}
-
-#[cfg(windows)]
-unsafe extern "system" fn ignore_ctrl_c(_ctrl_type: u32) -> i32 {
-    1
-}
 
 fn restore_terminal() {
     let _ = disable_raw_mode();
@@ -109,15 +95,6 @@ fn run_loop(
     while !app.should_quit {
         let _ = app.term.poll();
 
-        if let Some(req) = app.term.take_interactive() {
-            run_interactive_session(terminal, &req)?;
-            last_typing_cursor = None;
-            if let Ok(updated) = fs_index::FileIndex::scan(root) {
-                file_index = updated;
-            }
-            continue;
-        }
-
         if app.take_rescan_needed() {
             if let Ok(updated) = fs_index::FileIndex::scan(root) {
                 file_index = updated;
@@ -152,54 +129,6 @@ fn run_loop(
         }
     }
 
-    Ok(())
-}
-
-fn run_interactive_session(
-    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
-    req: &term::InteractiveRequest,
-) -> Result<()> {
-    restore_terminal();
-    match &req.command {
-        Some(cmd) => println!(
-            "\x1b[36m── kuro terminal interactiva ({}) ──\x1b[0m\n\x1b[90m❯ {cmd}\x1b[0m\n",
-            req.cwd.display()
-        ),
-        None => println!(
-            "\x1b[36m── kuro subshell ({}) — escribe 'exit' para volver al editor ──\x1b[0m\n",
-            req.cwd.display()
-        ),
-    }
-
-    #[cfg(windows)]
-    unsafe {
-        SetConsoleCtrlHandler(Some(ignore_ctrl_c), 1);
-    }
-
-    let mut proc = term::build_interactive_shell(req);
-    let status = proc
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status();
-
-    #[cfg(windows)]
-    unsafe {
-        SetConsoleCtrlHandler(Some(ignore_ctrl_c), 0);
-    }
-
-    if let Err(err) = status {
-        eprintln!("\nError al ejecutar comando interactivo: {err}");
-    }
-    if req.pause_after {
-        println!("\n\x1b[90m── Proceso terminado. Pulsa Enter para volver a kuro... ──\x1b[0m");
-        let mut buf = String::new();
-        let _ = io::stdin().read_line(&mut buf);
-    }
-
-    enable_raw_mode()?;
-    execute!(terminal.backend_mut(), EnterAlternateScreen)?;
-    terminal.clear()?;
     Ok(())
 }
 

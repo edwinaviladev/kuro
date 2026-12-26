@@ -275,12 +275,14 @@ fn draw_bottom_bar(frame: &mut Frame, app: &App, area: Rect) -> Option<u16> {
         .unwrap_or(&app.status);
     let pos = format!(" │ Ln {}, Col {} │ {msg}", app.buffer.cursor.row + 1, app.buffer.cursor.col + 1);
 
+    let term_bg = if app.term.is_running() && !app.term.visible { " │ ● term (Ctrl+T)" } else { "" };
     let line = Line::from(vec![
         Span::styled(badge, bold_sty(FG_DARK, bg)),
         Span::styled(format!(" {icon} {file}"), bold_sty(FG_TEXT, BG_BAR)),
         Span::styled(dirty, bold_sty(TN_YELLOW, BG_BAR)),
         Span::styled(format!(" │ {}", app.fmt_cfg.badge()), sty(TN_CYAN, BG_BAR)),
         Span::styled(lint_txt, bold_sty(lint_col, BG_BAR)),
+        Span::styled(term_bg, bold_sty(TN_YELLOW, BG_BAR)),
         Span::styled(pos, sty(FG_DIM, BG_BAR)),
     ]);
     frame.render_widget(Paragraph::new(line).style(Style::default().bg(BG_BAR)), area);
@@ -341,7 +343,7 @@ fn draw_help_overlay(frame: &mut Frame, area: Rect) {
         Line::from(Span::styled(" Formato, convención y guardado", bold_sty(TN_YELLOW, BG_POPUP))),
         Line::from("  Ctrl+S         Guardar al instante limpiando sangría y espacios"),
         Line::from("  Alt+F          Formatear archivo (rustfmt / biome / prettier / interno)"),
-        Line::from("  Ctrl+T / !     Abrir terminal integrada (!cmd o shell = interactiva)"),
+        Line::from("  Ctrl+T / !     Abrir / ocultar terminal integrada (comandos y servidores)"),
         Line::from("  q              Salir (confirma con q / y / ! si hay cambios)"),
         Line::from(""),
         Line::from(Span::styled(" Navegación, edición rápida y búsqueda", bold_sty(TN_CYAN, BG_POPUP))),
